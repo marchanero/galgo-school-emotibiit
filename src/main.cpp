@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include "EmotiBit.h"
+// heartRate.h ya está incluido por EmotiBit.h (checkForBeat para cálculo de HR/IBI)
+#include "DigitalFilter.h"  // Para filtros IIR
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
@@ -57,13 +59,139 @@ float bufTemp[dataSize];
 float bufAccelX[dataSize], bufAccelY[dataSize], bufAccelZ[dataSize];
 float bufGyroX[dataSize], bufGyroY[dataSize], bufGyroZ[dataSize];
 float bufMagX[dataSize], bufMagY[dataSize], bufMagZ[dataSize];
-
 // Timestamps por sensor (del EmotiBit)
 uint32_t tsPpgG, tsPpgR, tsPpgIR;
 uint32_t tsEda, tsTemp;
 uint32_t tsAccX, tsAccY, tsAccZ;
 uint32_t tsGyrX, tsGyrY, tsGyrZ;
 uint32_t tsMagX, tsMagY, tsMagZ;
+
+// ============================================================
+//                    HEART RATE / IBI CALCULATION (v2 - Profesional)
+// ============================================================
+// Algoritmo basado en investigación científica:
+// - Canal GREEN (menos susceptible a artefactos de movimiento)
+// - Filtro Bandpass Butterworth 0.5-4 Hz (estándar clínico)
+// - Slope Sum Function (SSF) para detección de picos
+// - Umbral adaptativo y validación con mediana
+
+// Filtros Butterworth Bandpass (0.5-4 Hz) usando cascada highpass + lowpass
+// Frecuencia de corte: 0.5 Hz (elimina deriva) y 4 Hz (elimina ruido/movimiento)
+DigitalFilter ppgHighpassFilter(DigitalFilter::FilterType::IIR_HIGHPASS, SAMPLE_RATE_PPG, 0.5f);
+DigitalFilter ppgLowpassFilter(DigitalFilter::FilterType::IIR_LOWPASS, SAMPLE_RATE_PPG, 4.0f);
+
+// Parámetros del algoritmo
+const float PPG_TIME_PERIOD_MS = (1.0f / SAMPLE_RATE_PPG) * 1000.0f;  // ~13.33 ms
+
+// Rangos fisiológicos válidos para HR (40-180 BPM)
+const float HR_MIN_BPM = 40.0f;
+const float HR_MAX_BPM = 180.0f;
+const float IBI_MIN_MS = 333.0f;   // 60000/180 = 333ms (180 BPM max)
+const float IBI_MAX_MS = 1500.0f;  // 60000/40 = 1500ms (40 BPM min)
+
+// Período refractario (tiempo mínimo entre latidos detectados)
+const uint32_t REFRACTORY_PERIOD_MS = 300;  // 300ms = 200 BPM max teórico
+
+// Slope Sum Function (SSF) - ventana de muestras
+const size_t SSF_WINDOW_SIZE = 6;  // ~80ms a 75Hz
+float ssfBuffer[SSF_WINDOW_SIZE] = {0};
+size_t ssfIndex = 0;
+
+// Buffer circular para IBIs (para calcular mediana)
+const size_t IBI_BUFFER_SIZE = 8;
+float ibiBuffer[IBI_BUFFER_SIZE] = {0};
+size_t ibiBufferIndex = 0;
+size_t ibiBufferCount = 0;
+
+// Variables de estado
+uint32_t lastBeatTimeMs = 0;
+uint32_t sampleCount = 0;
+float lastFilteredValue = 0;
+bool wasAboveThreshold = false;
+
+// Umbral adaptativo
+float signalRunningMean = 0;
+float signalRunningMax = 0;
+const float ADAPTIVE_ALPHA = 0.02f;  // Factor de suavizado para media móvil
+
+// Últimos valores calculados de HR/IBI
+float lastHeartRate = 0;
+float lastIBI = 0;
+uint32_t lastBeatTimestamp = 0;
+bool newBeatDetected = false;
+
+// ============================================================
+//                    FUNCIONES HR AUXILIARES
+// ============================================================
+
+// Calcular Slope Sum Function (SSF) - realza pendientes ascendentes
+float calculateSSF(float newSample) {
+  // Almacenar muestra
+  float oldSample = ssfBuffer[ssfIndex];
+  ssfBuffer[ssfIndex] = newSample;
+  ssfIndex = (ssfIndex + 1) % SSF_WINDOW_SIZE;
+
+  // Calcular suma de pendientes positivas
+  float ssf = 0;
+  for (size_t i = 1; i < SSF_WINDOW_SIZE; i++) {
+    size_t currIdx = (ssfIndex + i) % SSF_WINDOW_SIZE;
+    size_t prevIdx = (ssfIndex + i - 1) % SSF_WINDOW_SIZE;
+    float slope = ssfBuffer[currIdx] - ssfBuffer[prevIdx];
+    if (slope > 0) {
+      ssf += slope;
+    }
+  }
+  return ssf;
+}
+
+// Calcular mediana de los últimos IBIs
+float calculateMedianIBI() {
+  if (ibiBufferCount == 0) return 0;
+
+  // Copiar buffer para ordenar
+  float sorted[IBI_BUFFER_SIZE];
+  size_t count = min(ibiBufferCount, IBI_BUFFER_SIZE);
+  for (size_t i = 0; i < count; i++) {
+    sorted[i] = ibiBuffer[i];
+  }
+
+  // Ordenar (bubble sort simple, buffer pequeño)
+  for (size_t i = 0; i < count - 1; i++) {
+    for (size_t j = 0; j < count - i - 1; j++) {
+      if (sorted[j] > sorted[j + 1]) {
+        float temp = sorted[j];
+        sorted[j] = sorted[j + 1];
+        sorted[j + 1] = temp;
+      }
+    }
+  }
+
+  // Retornar mediana
+  if (count % 2 == 0) {
+    return (sorted[count / 2 - 1] + sorted[count / 2]) / 2.0f;
+  } else {
+    return sorted[count / 2];
+  }
+}
+
+// Añadir IBI al buffer circular
+void addIBIToBuffer(float ibi) {
+  ibiBuffer[ibiBufferIndex] = ibi;
+  ibiBufferIndex = (ibiBufferIndex + 1) % IBI_BUFFER_SIZE;
+  if (ibiBufferCount < IBI_BUFFER_SIZE) {
+    ibiBufferCount++;
+  }
+}
+
+// Validar IBI contra mediana (rechazar outliers)
+bool isValidIBI(float ibi) {
+  // Siempre aceptar si no hay historia
+  if (ibiBufferCount < 3) return true;
+
+  float median = calculateMedianIBI();
+  float tolerance = median * 0.25f;  // ±25% de tolerancia
+  return (ibi >= median - tolerance && ibi <= median + tolerance);
+}
 
 // Topics MQTT
 String topic_data;
@@ -102,7 +230,9 @@ struct LastSensorValues {
   float accX = 0, accY = 0, accZ = 0;
   float gyrX = 0, gyrY = 0, gyrZ = 0;
   float magX = 0, magY = 0, magZ = 0;
+  float heartRate = 0, ibi = 0;  // BPM e Inter-Beat Interval
   size_t nPpg = 0, nEda = 0, nTemp = 0, nAcc = 0, nGyr = 0, nMag = 0;
+  size_t nHR = 0, nIBI = 0;  // Contadores para HR e IBI
 } lastValues;
 
 // ============================================================
@@ -242,6 +372,85 @@ void publicarDatos() {
   size_t nMagY = emotibit.readData(EmotiBit::DataType::MAGNETOMETER_Y, bufMagY, dataSize, tsMagY);
   size_t nMagZ = emotibit.readData(EmotiBit::DataType::MAGNETOMETER_Z, bufMagZ, dataSize, tsMagZ);
 
+  // ============================================================
+  // Calcular Heart Rate / IBI usando PPG GREEN (v2 - Profesional)
+  // Pipeline: Bandpass Filter → SSF → Peak Detection → IBI → HR
+  // ============================================================
+  newBeatDetected = false;
+  size_t nHR = 0, nIBI = 0;
+
+  // Usar GREEN (menos susceptible a artefactos de movimiento)
+  if (nPpgG > 0) {
+    uint32_t currentTimeMs = millis();
+
+    for (size_t i = 0; i < nPpgG; i++) {
+      sampleCount++;
+
+      // 1. Filtro Bandpass (0.5-4 Hz) usando cascada HP + LP
+      float filtered = ppgHighpassFilter.filter(bufPpgGreen[i]);
+      filtered = ppgLowpassFilter.filter(filtered);
+
+      // 2. Slope Sum Function (SSF) - realza pendientes ascendentes
+      float ssf = calculateSSF(filtered);
+
+      // 3. Actualizar estadísticas adaptativas
+      signalRunningMean = signalRunningMean * (1.0f - ADAPTIVE_ALPHA) + ssf * ADAPTIVE_ALPHA;
+      if (ssf > signalRunningMax) {
+        signalRunningMax = ssf;
+      } else {
+        signalRunningMax = signalRunningMax * 0.999f;  // Decay lento
+      }
+
+      // 4. Umbral adaptativo
+      float threshold = signalRunningMean + 0.4f * (signalRunningMax - signalRunningMean);
+
+      // 5. Detección de pico (cruce de umbral descendente = pico detectado)
+      bool isAboveThreshold = (ssf > threshold);
+      bool peakDetected = (wasAboveThreshold && !isAboveThreshold && ssf > signalRunningMean * 1.5f);
+      wasAboveThreshold = isAboveThreshold;
+
+      // 6. Verificar período refractario
+      uint32_t timeSinceLastBeat = currentTimeMs - lastBeatTimeMs;
+
+      if (peakDetected && timeSinceLastBeat >= REFRACTORY_PERIOD_MS) {
+        // Calcular IBI
+        float ibi = (float)timeSinceLastBeat;
+
+        // Validar rango fisiológico
+        if (ibi >= IBI_MIN_MS && ibi <= IBI_MAX_MS) {
+          // Validar contra mediana de IBIs anteriores
+          if (isValidIBI(ibi)) {
+            // Calcular timestamp del latido
+            uint32_t timeAdjustment = (nPpgG - i - 1) * PPG_TIME_PERIOD_MS;
+            uint32_t beatTime = tsPpgG - timeAdjustment;
+
+            // Añadir IBI al buffer para futuras validaciones
+            addIBIToBuffer(ibi);
+
+            // Calcular HR desde mediana de IBIs (más estable)
+            float medianIBI = calculateMedianIBI();
+            float hr = 60000.0f / medianIBI;
+
+            // Guardar valores
+            lastHeartRate = hr;
+            lastIBI = ibi;
+            lastBeatTimestamp = beatTime;
+            lastBeatTimeMs = currentTimeMs;
+            newBeatDetected = true;
+            nHR = 1;
+            nIBI = 1;
+          }
+        }
+
+        // Actualizar tiempo del último latido aunque no sea válido
+        // para mantener el período refractario correcto
+        if (ibi >= IBI_MIN_MS) {
+          lastBeatTimeMs = currentTimeMs;
+        }
+      }
+    }
+  }
+
   // Total de muestras
   size_t totalSamples = nPpgG + nPpgR + nPpgIR + nEda + nTemp +
                         nAccX + nAccY + nAccZ + nGyrX + nGyrY + nGyrZ +
@@ -266,12 +475,18 @@ void publicarDatos() {
   if (nMagX > 0) lastValues.magX = bufMagX[nMagX - 1];
   if (nMagY > 0) lastValues.magY = bufMagY[nMagY - 1];
   if (nMagZ > 0) lastValues.magZ = bufMagZ[nMagZ - 1];
+  if (newBeatDetected) {
+    lastValues.heartRate = lastHeartRate;
+    lastValues.ibi = lastIBI;
+  }
   lastValues.nPpg = nPpgG;
   lastValues.nEda = nEda;
   lastValues.nTemp = nTemp;
   lastValues.nAcc = nAccX;
   lastValues.nGyr = nGyrX;
   lastValues.nMag = nMagX;
+  lastValues.nHR = nHR;
+  lastValues.nIBI = nIBI;
 
   // Construir JSON
   jsonDoc.clear();
@@ -357,6 +572,16 @@ void publicarDatos() {
     }
   }
 
+  // Heart Rate (BPM) e Inter-Beat Interval (ms)
+  // NOTA: Estos son datos APERIÓDICOS - solo se generan cuando se detecta un latido
+  // Unidades: BPM (beats per minute), IBI en milisegundos
+  if (newBeatDetected) {
+    JsonObject hr = jsonDoc["hr"].to<JsonObject>();
+    hr["ts"] = lastBeatTimestamp;
+    hr["bpm"] = serialized(String(lastHeartRate, 1));  // BPM con 1 decimal
+    hr["ibi"] = (int)lastIBI;  // IBI en ms (entero)
+  }
+
   // Serializar y publicar
   String payload;
   serializeJson(jsonDoc, payload);
@@ -366,12 +591,12 @@ void publicarDatos() {
     totalBytesSent += payload.length();
 
     // Log compacto
-    Serial.printf("[%s] #%lu | %4d B | PPG:%d/%d/%d EDA:%d T:%d ACC:%d GYR:%d MAG:%d\n",
+    Serial.printf("[%s] #%lu | %4d B | PPG:%d/%d/%d EDA:%d T:%d ACC:%d GYR:%d MAG:%d HR:%d\n",
                   getTimeStr().c_str(),
                   packetSequence - 1,
                   payload.length(),
                   nPpgG, nPpgR, nPpgIR,
-                  nEda, nTemp, nAccX, nGyrX, nMagX);
+                  nEda, nTemp, nAccX, nGyrX, nMagX, nHR);
   } else {
     packetsFail++;
     logError("DATA", "Fallo pub seq=%lu (%d bytes)", packetSequence - 1, payload.length());
@@ -474,6 +699,8 @@ void printLogSummary() {
                 lastValues.gyrX, lastValues.gyrY, lastValues.gyrZ, lastValues.nGyr);
   Serial.printf("    MAG:  X=%.1f Y=%.1f Z=%.1f uT (n=%d)\n",
                 lastValues.magX, lastValues.magY, lastValues.magZ, lastValues.nMag);
+  Serial.printf("    HR:   %.1f BPM | IBI: %.0f ms (n=%d/%d)\n",
+                lastValues.heartRate, lastValues.ibi, lastValues.nHR, lastValues.nIBI);
 
   printSeparator('=', 70);
   Serial.println();
@@ -511,7 +738,7 @@ void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(2000);
 
-  printHeader("EmotiBit MQTT v3.0");
+  printHeader("EmotiBit MQTT v3.2 (HR Pro)");
   Serial.printf("  Build: %s %s\n", __DATE__, __TIME__);
   Serial.printf("  Intervalo datos: %d ms\n", PUBLISH_INTERVAL_MS);
   Serial.printf("  Intervalo status: %d ms\n", HEARTBEAT_INTERVAL_MS);
